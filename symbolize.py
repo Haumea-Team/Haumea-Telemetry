@@ -5,9 +5,10 @@ with function names and source lines.
 
 SYMBOLS is the release's haumea-symbols-<version>.zip (or the folder it
 unpacks to). Needs addr2line for Linux builds and llvm-symbolizer for
-Windows (PDB) and macOS (dSYM) builds. The report's build_id must be the one
-the zip's BUILD_IDS.txt lists for its platform, or the names would be another
-binary's; --any-build symbolizes anyway.
+Windows (PDB, gl3 and d3d9) and macOS (dSYM) builds. The report's build_id
+must be one the zip's BUILD_IDS.txt lists for its OS, or the names would be
+another binary's; --any-build symbolizes anyway (on Windows, as the build its
+frames' module names: haumea.exe or haumea-d3d9.exe).
 """
 import json
 import sys
@@ -31,16 +32,20 @@ def main(argv):
 		if source.is_file():
 			folder = Path(tmp) / 'symbols'
 			symbols.unpack(source, folder)
-		if not any_build and not symbols.build_id_matches(folder, report['os'], report.get('build_id')):
-			print(f"build_id {report.get('build_id') or '(none)'} is not this release's "
-			      f"{symbols.PLATFORM[report['os']]} build: --any-build to symbolize anyway", file=sys.stderr)
-			return 1
-		debug = symbols.debug_file(folder, report['os'])
+		platform = symbols.platform_of(folder, report['os'], report.get('build_id'))
+		if not platform:
+			if not any_build:
+				print(f"build_id {report.get('build_id') or '(none)'} is not this release's "
+				      f"{'/'.join(symbols.PLATFORMS[report['os']])} build: --any-build to symbolize anyway",
+				      file=sys.stderr)
+				return 1
+			platform = symbols.guess_platform(report)
+		debug = symbols.debug_file(folder, platform)
 		if not debug:
-			print(f'no {symbols.PLATFORM[report["os"]]} symbols in {source}', file=sys.stderr)
+			print(f'no {platform} symbols in {source}', file=sys.stderr)
 			return 1
 		own = [i for i, f in enumerate(report['frames']) if f['module'] in symbols.OWN]
-		resolved = dict(zip(own, symbols.run_symbolizer(debug, report['os'],
+		resolved = dict(zip(own, symbols.run_symbolizer(debug, platform,
 		                                                [report['frames'][i]['offset'] for i in own])))
 	reason = report.get('crash', {}).get('signal') or report.get('crash', {}).get('code') or \
 		report.get('error', {}).get('where', '')

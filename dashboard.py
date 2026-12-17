@@ -12,6 +12,8 @@ import json
 import re
 import urllib.parse
 
+import symbols
+
 RANGES = (7, 30, 90)
 FILTERS = (('open', 'Open'), ('new', 'New'), ('regression', 'Regressions'), ('all', 'All'))
 CHANNEL_COLOURS = (('production', '#5B9BFF'), ('beta', '#A98BFF'), ('dev', '#5C6370'), ('pr', '#5C6370'))
@@ -404,7 +406,7 @@ def symbolized_frames(s, r):
 	names = s.symbols.symbolize(r) or []
 	out, first_own = [], True
 	for i, f in enumerate(r.get('frames', [])):
-		ours = f['module'] in ('haumea', 'haumea.exe')
+		ours = f['module'] in symbols.OWN
 		name = (names[i] if i < len(names) and names[i] else '') or f.get('symbol') or f['offset']
 		top = ours and first_own
 		first_own = first_own and not ours

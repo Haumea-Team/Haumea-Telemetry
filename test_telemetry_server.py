@@ -11,8 +11,10 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import haumea_telemetry  # noqa: E402
+import symbols  # noqa: E402
 
 FORWARDED_IP = '203.0.113.77'
 
@@ -398,6 +401,110 @@ class ServerTests(unittest.TestCase):
 		out = subprocess.run(args, capture_output=True, text=True)
 		self.assertEqual(out.returncode, 1)
 		self.assertIn('--any-build', out.stderr)
+		out = subprocess.run(args + ['--any-build'], capture_output=True, text=True)
+		self.assertEqual(out.returncode, 0, out.stderr)
+		self.assertIn('crash_here', out.stdout)
+
+
+# ---- Windows symbols -------------------------------------------------------------------
+
+def pe_build_id(exe):
+	"""The PE's CodeView GUID and age, as crashreports.cpp findBuildId writes them."""
+	data = Path(exe).read_bytes()
+	at = data.index(b'RSDS')
+	d1, d2, d3 = struct.unpack_from('<IHH', data, at + 4)
+	age, = struct.unpack_from('<I', data, at + 20)
+	return '%08X%04X%04X%s%X' % (d1, d2, d3, data[at + 12:at + 20].hex().upper(), age)
+
+
+WINDOWS_TOOLS = all(shutil.which(t) for t in ('clang', 'lld-link', 'llvm-symbolizer'))
+
+
+@unittest.skipUnless(WINDOWS_TOOLS, 'needs clang, lld-link and llvm-symbolizer')
+class WindowsSymbolsTests(unittest.TestCase):
+	"""Two tiny Windows builds, linked with a PDB, stand in for haumea.exe
+	and haumea-d3d9.exe; offsets are RVAs, as the editor reports them."""
+
+	@classmethod
+	def setUpClass(cls):
+		cls.tmp = Path(tempfile.mkdtemp(prefix='haumea-telemetry-win-'))
+		cls.ids, cls.rvas = {}, {}
+		folder = cls.tmp / 'symbols' / '1.0.0.30'
+		# The d3d9 build has a function more in front, so its RVAs differ.
+		for platform, name, extra in (('windows-gl3', 'haumea', ''),
+		                              ('windows-d3d9', 'haumea-d3d9', 'int d3d9_only(void) { return 9; }\n')):
+			src = cls.tmp / f'{platform}.c'
+			src.write_text(extra + 'int crash_here(int *p) { return *p; }\nint caller(void) { return crash_here(0); }\n'
+			               'int mainCRTStartup(void) { return caller(); }\n')
+			obj = cls.tmp / f'{platform}.obj'
+			subprocess.run(['clang', '--target=x86_64-pc-windows-msvc', '-g', '-gcodeview', '-O0', '-c', str(src),
+			                '-o', str(obj)], check=True)
+			out = folder / platform
+			out.mkdir(parents=True)
+			# The build names both PDBs haumea.pdb; the zip names them after their exe.
+			subprocess.run(['lld-link', '/debug', '/nodefaultlib', '/entry:mainCRTStartup', '/subsystem:console',
+			                f'/out:{out / (name + ".exe")}', f'/pdb:{cls.tmp / platform}.pdb',
+			                f'/map:{cls.tmp / platform}.map', str(obj)], check=True)
+			shutil.move(f'{cls.tmp / platform}.pdb', out / f'{name}.pdb')
+			cls.ids[platform] = pe_build_id(out / f'{name}.exe')
+			mapped = (cls.tmp / f'{platform}.map').read_text()
+			base = int(re.search(r'Preferred load address is ([0-9a-fA-F]+)', mapped).group(1), 16)
+			cls.rvas[platform] = {m.group(1): hex(int(m.group(2), 16) - base) for m in
+			                      re.finditer(r'^\s*\S+\s+(crash_here|caller)\s+([0-9a-fA-F]{16})', mapped, re.M)}
+		(folder / 'BUILD_IDS.txt').write_text(''.join(f'{p} {i}\n' for p, i in cls.ids.items()))
+		cls.cache = symbols.SymbolCache(cls.tmp / 'symbols', 'http://127.0.0.1:9/none', fetch=False)
+
+	@classmethod
+	def tearDownClass(cls):
+		shutil.rmtree(cls.tmp, ignore_errors=True)
+
+	def windows_report(self, platform, module):
+		rva = self.rvas[platform]
+		frames = [{'module': module, 'offset': rva['crash_here']}, {'module': 'kernel32.dll', 'offset': '0x17344'},
+		          {'module': module, 'offset': rva['caller']}]
+		return haumea_telemetry.validate_report(report(version='1.0.0.30', os='windows', os_version='10',
+		                                               build_id=self.ids[platform], frames=frames))
+
+	def test_gl3_and_d3d9_frames_get_names_through_the_exe(self):
+		for platform, module in (('windows-gl3', 'haumea.exe'), ('windows-d3d9', 'haumea-d3d9.exe')):
+			r = self.windows_report(platform, module)
+			names = self.cache.symbolize(r)
+			self.assertIn('crash_here', names[0], platform)
+			self.assertIn(f'{platform}.c:', names[0], platform)
+			self.assertEqual(names[1], '', platform)
+			self.assertIn('caller', names[2], platform)
+			self.assertTrue(self.cache.function_names(r)[0].startswith('crash_here'), platform)
+
+	def test_another_windows_build_keeps_its_offsets(self):
+		r = self.windows_report('windows-d3d9', 'haumea-d3d9.exe')
+		r['build_id'] = 'B' * 33
+		self.assertIsNone(self.cache.symbolize(r))
+		self.assertEqual(self.cache.function_names(r), [])
+
+	def test_a_zip_with_only_the_pdb(self):
+		# Zips from before the exe went in: a stand-in exe reads the PDB.
+		old = self.tmp / 'old'
+		shutil.copytree(self.tmp / 'symbols' / '1.0.0.30', old)
+		(old / 'windows-d3d9' / 'haumea-d3d9.exe').unlink()
+		pairs = symbols.run_symbolizer(old / 'windows-d3d9' / 'haumea-d3d9.pdb', 'windows-d3d9',
+		                               [self.rvas['windows-d3d9']['crash_here']])
+		self.assertTrue(pairs[0][0].startswith('crash_here'), pairs)
+		# A PDB llvm-symbolizer can't read leaves '??' (offsets), not an error.
+		(old / 'windows-gl3' / 'haumea.exe').unlink()
+		(old / 'windows-gl3' / 'haumea.pdb').write_bytes(b'not a pdb')
+		self.assertEqual(symbols.run_symbolizer(old / 'windows-gl3' / 'haumea.pdb', 'windows-gl3', ['0x1000']),
+		                 [('??', '??:0')])
+
+	def test_symbolize_cli_names_d3d9_frames(self):
+		r = self.windows_report('windows-d3d9', 'haumea-d3d9.exe')
+		path = self.tmp / 'report-d3d9.json'
+		path.write_text(json.dumps(r))
+		args = [sys.executable, str(HERE / 'symbolize.py'), str(path), str(self.tmp / 'symbols' / '1.0.0.30')]
+		out = subprocess.run(args, capture_output=True, text=True)
+		self.assertEqual(out.returncode, 0, out.stderr)
+		self.assertIn('crash_here', out.stdout)
+		# --any-build picks the d3d9 symbols by the frames' module.
+		path.write_text(json.dumps(dict(r, build_id='C' * 33)))
 		out = subprocess.run(args + ['--any-build'], capture_output=True, text=True)
 		self.assertEqual(out.returncode, 0, out.stderr)
 		self.assertIn('crash_here', out.stdout)

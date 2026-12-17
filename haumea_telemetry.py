@@ -268,7 +268,8 @@ def validate_report(data):
 
 def signature_of(r):
 	"""The client's signature, recomputed: sha1 of kind, reason and the first
-	five haumea frames as module+offset."""
+	five haumea frames as module+offset. As the client counts them
+	(crashreports.cpp signatureOf): haumea and haumea.exe only."""
 	own = [f for f in r['frames'] if f['module'] in ('haumea', 'haumea.exe')][:5]
 	text_ = r['kind'] + '\n' + r['reason'] + '\n' + ''.join(f"{f['module']}+{f['offset']}\n" for f in own)
 	return hashlib.sha1(text_.encode()).hexdigest()
@@ -276,7 +277,7 @@ def signature_of(r):
 
 def group_title(r):
 	if r['kind'] == 'crash':
-		own = next((f for f in r['frames'] if f['module'] in ('haumea', 'haumea.exe')), r['frames'][0])
+		own = next((f for f in r['frames'] if f['module'] in symbols.OWN), r['frames'][0])
 		where = own['symbol'] or f"{own['module']}+{own['offset']}"
 		return f"{r['reason']} in {where}"
 	return f"{r['reason']}: {r.get('message', '')[:80]}"
