@@ -11,6 +11,7 @@ and reports.itsneufox.xyz over HTTPS. Routes:
 
     POST /haumea/telemetry/ping   a ping (JSON, under 1 KB): 204
     POST /haumea/reports          a crash or error report (JSON, up to 256 KB): 204
+    POST /haumea/prefabs          a prefab shared with the community (JSON, up to 256 KB): 202
     GET  /privacy                 what is collected and kept
     GET  /stats                   what it all adds up to, for anyone (totals only)
     GET  /dashboard/...           the dashboard (dashboard.py), behind Cloudflare Access
@@ -51,6 +52,7 @@ import symbols  # noqa: E402
 
 PING_MAX = 1024
 REPORT_MAX = 256 * 1024
+PREFAB_MAX = 256 * 1024
 UID = re.compile(r'[0-9a-f]{32}')
 HEX40 = re.compile(r'[0-9a-f]{40}')
 VERSION = re.compile(r'\d{1,4}\.\d{1,4}\.\d{1,4}\.\d{1,9}')
@@ -73,6 +75,16 @@ DEFAULTS = {
 	'HAUMEA_FETCH_SYMBOLS': '1',
 	'HAUMEA_RATE_PINGS': '30',	# per IP per minute
 	'HAUMEA_RATE_REPORTS': '10',
+	'HAUMEA_RATE_PREFABS': '3',
+	# Shared prefabs, for review: no one needs a GitHub account. Each becomes an
+	# issue in HAUMEA_PREFABS_REPO when HAUMEA_PREFABS_TOKEN is set (a
+	# fine-grained token with Issues: read and write on that repository only),
+	# and a Discord message with the file either way. At most
+	# HAUMEA_PREFABS_PER_DAY a day from everyone, so a flood can't bury them.
+	'HAUMEA_PREFABS_REPO': 'Haumea-Team/prefabs',
+	'HAUMEA_PREFABS_TOKEN': '',
+	'HAUMEA_PREFABS_PER_DAY': '50',
+	'HAUMEA_GITHUB_API': 'https://api.github.com',
 	'HAUMEA_TRUST_PROXY': '1',	# X-Forwarded-For from 127.0.0.1 (Caddy)
 	'DISCORD_WEBHOOK_URL': '',
 	'HAUMEA_ALERT_SPIKE': '10',	# reports of one group in an hour
@@ -134,6 +146,9 @@ CREATE TABLE IF NOT EXISTS alerts (
 	id INTEGER PRIMARY KEY, created TEXT, kind TEXT, group_id INTEGER, detail TEXT,
 	sent INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS prefabs (
+	id INTEGER PRIMARY KEY, received TEXT, name TEXT, place TEXT, tags TEXT, author TEXT,
+	version TEXT, body TEXT, issue_url TEXT, discord INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0);
 '''
 
 
@@ -165,6 +180,10 @@ class Store:
 
 class Bad(Exception):
 	pass
+
+
+class Full(Exception):
+	"""Enough for today: try again later."""
 
 
 def text(value, limit, name, required=True):
@@ -266,6 +285,49 @@ def validate_report(data):
 	return r
 
 
+def line(value, limit, name, required=True):
+	"""One line of untrusted text: control characters dropped, spaces collapsed."""
+	value = ' '.join(re.sub(r'[\x00-\x1f\x7f]', ' ', text(value, limit * 4, name, required)).split())[:limit]
+	if required and not value:
+		raise Bad(name)
+	return value
+
+
+PREFAB_MODEL = re.compile(r'(-?\d+),')
+PREFAB_MATERIAL = re.compile(r'material -?\d+ -?\d+ (-?\d+)')
+
+
+def validate_prefab(data):
+	if set(data) - {'name', 'place', 'tags', 'author', 'version', 'prefab'}:
+		raise Bad('fields')
+	body = data.get('prefab')
+	if not isinstance(body, str) or not body.startswith('HAUMEA_PREFAB') or '\x00' in body \
+			or len(body.encode('utf-8')) > PREFAB_MAX:
+		raise Bad('prefab')
+	for row in body.splitlines():
+		m = PREFAB_MODEL.match(row) or PREFAB_MATERIAL.match(row)
+		if m and int(m[1]) < 0:
+			raise Bad('custom model')	# no one else has a workspace's own models
+	version = data.get('version')
+	return {'name': line(data.get('name'), 80, 'name'),
+	        'place': line(data.get('place'), 200, 'place', False),
+	        'tags': line(data.get('tags'), 200, 'tags', False),
+	        'author': line(data.get('author'), 40, 'author', False),
+	        'version': match(version, VERSION, 'version') if version is not None else '',
+	        'prefab': body}
+
+
+def markdown_line(value):
+	"""Untrusted text as plain words in an issue: no markup, links or mentions."""
+	value = re.sub(r'([\\`*_{}\[\]()<>#+!|~])', r'\\\1', value)
+	return value.replace('@', '@\u200b').replace('://', ':\u200b//') or '-'
+
+
+def fenced(body):
+	fence = '`' * max(3, max((len(m) for m in re.findall(r'`+', body)), default=0) + 1)
+	return f'{fence}\n{body.rstrip()}\n{fence}'
+
+
 def signature_of(r):
 	"""The client's signature, recomputed: sha1 of kind, reason and the first
 	five haumea frames as module+offset. As the client counts them
@@ -299,10 +361,12 @@ class Service:
 			self.access = access.AccessVerifier(config['HAUMEA_ACCESS_TEAM'], config['HAUMEA_ACCESS_AUD'])
 		# Symbols may need a download, so issues are linked off the request.
 		self.linking = queue.Queue()
+		self.prefabs_waiting = threading.Event()
 
 	def allowed(self, ip, kind):
 		"""Per-IP rate limit, in memory only: a sliding minute."""
-		limit = int(self.config['HAUMEA_RATE_PINGS' if kind == 'ping' else 'HAUMEA_RATE_REPORTS'])
+		limit = int(self.config[{'ping': 'HAUMEA_RATE_PINGS', 'prefab': 'HAUMEA_RATE_PREFABS'}.get(
+			kind, 'HAUMEA_RATE_REPORTS')])
 		key = (kind, ip)
 		t = time.monotonic()
 		with self.limits_lock:
@@ -368,6 +432,80 @@ class Service:
 			self.alerter.queue('new', group)
 		self.alerter.check_spike(group)
 
+	def prefab(self, p):
+		"""Keeps a shared prefab and wakes the sender. False past the day's limit."""
+		t = now()
+		day = t.strftime('%Y-%m-%d')
+
+		def write(db):
+			n = db.execute('SELECT COUNT(*) FROM prefabs WHERE received >= ?', (day + 'T00:00:00Z',)).fetchone()[0]
+			if n >= int(self.config['HAUMEA_PREFABS_PER_DAY']):
+				return False
+			db.execute('INSERT INTO prefabs (received, name, place, tags, author, version, body) '
+			           'VALUES (?, ?, ?, ?, ?, ?, ?)',
+			           (iso(t), p['name'], p['place'], p['tags'], p['author'], p['version'], p['prefab']))
+			return True
+		if not self.store.tx(write):
+			return False
+		self.prefabs_waiting.set()
+		return True
+
+	def prefab_worker(self, stop):
+		"""Sends kept prefabs on: an issue, a Discord message. A failure is
+		tried again a minute later, five times."""
+		while not stop.is_set():
+			self.prefabs_waiting.wait(60)
+			self.prefabs_waiting.clear()
+			try:
+				self.send_prefabs()
+			except Exception as e:
+				print(f'prefabs: {type(e).__name__}: {e}', file=sys.stderr)
+
+	def send_prefabs(self):
+		token = self.config['HAUMEA_PREFABS_TOKEN']
+		rows = self.store.q('SELECT id, received, name, place, tags, author, version, body, issue_url, discord '
+		                    'FROM prefabs WHERE attempts < 5 AND ((? AND issue_url IS NULL) OR '
+		                    '(? AND discord = 0)) ORDER BY id LIMIT 20', (bool(token), bool(self.alerter.url)))
+		for pid, received, name, place, tags, author, version, body, issue_url, discord in rows:
+			self.store.q('UPDATE prefabs SET attempts = attempts + 1 WHERE id = ?', (pid,))
+			p = {'name': name, 'place': place, 'tags': tags, 'author': author, 'version': version, 'prefab': body}
+			if token and not issue_url:
+				issue_url = self.open_prefab_issue(p)
+				if issue_url:
+					self.store.q('UPDATE prefabs SET issue_url = ? WHERE id = ?', (issue_url, pid))
+			if self.alerter.url and not discord:
+				if self.alerter.prefab(p, issue_url):
+					self.store.q('UPDATE prefabs SET discord = 1 WHERE id = ?', (pid,))
+
+	def prefab_issue_body(self, p):
+		rows = [('Name', p['name']), ('Where it fits', p['place']), ('Tags', p['tags']),
+		        ('Shared by', p['author'] or 'someone who left no name'), ('Haumea', p['version'] or '?')]
+		head = '\n'.join(f'**{k}:** {markdown_line(v)}' for k, v in rows)
+		return (f'{head}\n\nSent from Haumea Studio without a GitHub account. The prefab file:\n\n'
+		        f'{fenced(p["prefab"])}\n')
+
+	def open_prefab_issue(self, p):
+		"""The issue's address, or '' when GitHub didn't take it."""
+		repo = self.config['HAUMEA_PREFABS_REPO']
+		body = self.prefab_issue_body(p)
+		if len(body) > 65000:	# GitHub's limit: the file goes to Discord only
+			body = self.prefab_issue_body(dict(p, prefab='(too big for an issue: the file is in the Discord message)'))
+		data = json.dumps({'title': f'Prefab: {p["name"]}', 'body': body, 'labels': ['prefab']}).encode()
+		req = urllib.request.Request(f"{self.config['HAUMEA_GITHUB_API'].rstrip('/')}/repos/{repo}/issues", data=data,
+		                             headers={'Authorization': 'Bearer ' + self.config['HAUMEA_PREFABS_TOKEN'],
+		                                      'Accept': 'application/vnd.github+json', 'User-Agent': 'haumea-telemetry',
+		                                      'X-GitHub-Api-Version': '2022-11-28',
+		                                      'Content-Type': 'application/json'})
+		try:
+			with urllib.request.urlopen(req, timeout=20) as r:
+				url = json.loads(r.read() or b'{}').get('html_url', '')
+				return url if isinstance(url, str) and url.startswith('https://') else ''
+		except urllib.error.HTTPError as e:
+			print(f'prefabs: GitHub HTTP {e.code}', file=sys.stderr)	# never the token
+		except (OSError, ValueError) as e:
+			print(f'prefabs: GitHub {type(e).__name__}', file=sys.stderr)
+		return ''
+
 	def link_worker(self, stop):
 		while not stop.is_set():
 			try:
@@ -414,6 +552,7 @@ class Service:
 			db.execute('DELETE FROM crash_groups WHERE id NOT IN (SELECT DISTINCT group_id FROM reports) '
 			           'AND fixed_in IS NULL')
 			db.execute('DELETE FROM alerts WHERE sent = 1 AND created < ?', (reports,))
+			db.execute('DELETE FROM prefabs WHERE received < ?', (reports,))
 		self.store.tx(write)
 
 
@@ -613,12 +752,30 @@ footer{{color:#9aa1ad;font-size:12px}}@media(max-width:600px){{main{{padding:16p
 </main></body></html>'''
 		return ('haumea-crash-details.html', document.encode('utf-8', 'replace'))
 
+	def prefab(self, p, issue_url):
+		"""A shared prefab: who sent it, where it fits and the file to review."""
+		clip = lambda v: (v or '-')[:1000]
+		fields = [{'name': 'Where it fits', 'value': clip(p['place'])},
+		          {'name': 'Tags', 'value': clip(p['tags']), 'inline': True},
+		          {'name': 'Shared by', 'value': clip(p['author']), 'inline': True},
+		          {'name': 'Haumea', 'value': clip(p['version']), 'inline': True}]
+		embed = {'title': f"Prefab shared: {p['name']}"[:250], 'color': 0x2ECC71, 'fields': fields,
+		         'description': 'Review the attached file, then add it to the prefabs repository.'}
+		if issue_url:
+			embed['url'] = issue_url
+		name = re.sub(r'[^A-Za-z0-9 _-]', '', p['name']).strip()[:60] or 'prefab'
+		return self.post({'username': 'Haumea Studio', 'embeds': [embed], 'allowed_mentions': {'parse': []}},
+		                 attachment=(name + '.haumea', p['prefab'].encode('utf-8'), 'text/plain',
+		                             'The prefab as Haumea saved it'))
+
 	def post(self, payload, attachment=None, attempts=3):
 		wire_payload = dict(payload)
 		if attachment:
-			filename, content = attachment
+			filename, content = attachment[:2]
+			mime = attachment[2] if len(attachment) > 2 else 'text/html'
 			wire_payload['attachments'] = [{'id': 0, 'filename': filename,
-			                                'description': 'Self-contained dashboard snapshot; no login required'}]
+			                                'description': attachment[3] if len(attachment) > 3 else
+			                                'Self-contained dashboard snapshot; no login required'}]
 			boundary = '----haumea-' + os.urandom(16).hex()
 			encoded = json.dumps(wire_payload).encode('utf-8')
 			data = (b'--' + boundary.encode() + b'\r\n'
@@ -626,7 +783,7 @@ footer{{color:#9aa1ad;font-size:12px}}@media(max-width:600px){{main{{padding:16p
 			        b'Content-Type: application/json\r\n\r\n' + encoded + b'\r\n'
 			        b'--' + boundary.encode() + b'\r\n'
 			        + f'Content-Disposition: form-data; name="files[0]"; filename="{filename}"\r\n'.encode()
-			        + b'Content-Type: text/html; charset=utf-8\r\n\r\n' + content + b'\r\n'
+			        + f'Content-Type: {mime}; charset=utf-8\r\n\r\n'.encode() + content + b'\r\n'
 			        + b'--' + boundary.encode() + b'--\r\n')
 			content_type = f'multipart/form-data; boundary={boundary}'
 		else:
@@ -737,6 +894,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 			return self.ingest('ping', PING_MAX, lambda d: self.service.ping(validate_ping(d)))
 		if path == '/haumea/reports':
 			return self.ingest('report', REPORT_MAX, lambda d: self.service.report(validate_report(d)))
+		if path == '/haumea/prefabs':
+			return self.ingest('prefab', PREFAB_MAX + 4096, self.shared_prefab)
 		m = re.fullmatch(r'/dashboard/group/(\d+)/fixed', path)
 		if m:
 			if not self.authorised():
@@ -756,6 +915,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 			return self.reply(303, extra=[('Location', f'/dashboard/group/{m[1]}')])
 		self.reply(404)
 
+	def shared_prefab(self, data):
+		if not self.service.prefab(validate_prefab(data)):
+			raise Full()
+		return 202
+
 	def ingest(self, kind, limit, handle):
 		if not self.service.allowed(self.client_ip(), kind):
 			return self.reply(429)
@@ -765,10 +929,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 		if err:
 			return self.reply(err)
 		try:
-			handle(parse_json(raw))
+			code = handle(parse_json(raw))
 		except Bad:
 			return self.reply(400)	# never echo the input
-		self.reply(204)
+		except Full:
+			return self.reply(503, extra=[('Retry-After', '3600')])
+		self.reply(code if isinstance(code, int) else 204)
 
 	def authorised(self):
 		"""Who is signed in (an email with Cloudflare Access, else the
@@ -873,6 +1039,7 @@ def serve(config):
 	stop = threading.Event()
 	threading.Thread(target=background, args=(service, stop), daemon=True).start()
 	threading.Thread(target=service.link_worker, args=(stop,), daemon=True).start()
+	threading.Thread(target=service.prefab_worker, args=(stop,), daemon=True).start()
 	return httpd, service, stop
 
 

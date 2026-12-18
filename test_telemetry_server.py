@@ -42,6 +42,8 @@ def free_port():
 
 class FakeWebhook(http.server.BaseHTTPRequestHandler):
 	posts = []
+	files = []	# (filename, bytes) of each post's attachment
+	issues = []	# (Authorization, JSON) of each issue opened through the fake GitHub API
 	busy = 0	# answer 429 this many times first
 
 	def log_message(self, *a):
@@ -60,8 +62,28 @@ class FakeWebhook(http.server.BaseHTTPRequestHandler):
 				return json.loads(data.rstrip(b'\r\n'))
 		raise ValueError('no payload_json part')
 
+	@staticmethod
+	def attachment(content_type, body):
+		if not content_type.startswith('multipart/form-data'):
+			return None
+		boundary = content_type.split('boundary=', 1)[1].encode()
+		for part in body.split(b'--' + boundary):
+			head, _, data = part.partition(b'\r\n\r\n')
+			m = re.search(rb'name="files\[0\]"; filename="([^"]*)"', head)
+			if m:
+				return m[1].decode(), data[:-2]
+		return None
+
 	def do_POST(self):
 		body = self.rfile.read(int(self.headers['Content-Length']))
+		if self.path.startswith('/github/repos/'):
+			FakeWebhook.issues.append((self.headers.get('Authorization'), self.path, json.loads(body)))
+			data = json.dumps({'html_url': f'https://github.com/x/issues/{len(FakeWebhook.issues)}'}).encode()
+			self.send_response(201)
+			self.send_header('Content-Length', str(len(data)))
+			self.end_headers()
+			self.wfile.write(data)
+			return
 		if FakeWebhook.busy > 0:
 			FakeWebhook.busy -= 1
 			data = b'{"retry_after": 0.2}'
@@ -71,6 +93,7 @@ class FakeWebhook(http.server.BaseHTTPRequestHandler):
 			self.wfile.write(data)
 			return
 		FakeWebhook.posts.append(FakeWebhook.payload(self.headers.get('Content-Type', ''), body))
+		FakeWebhook.files.append(FakeWebhook.attachment(self.headers.get('Content-Type', ''), body))
 		self.send_response(204)
 		self.end_headers()
 
@@ -115,7 +138,9 @@ class ServerTests(unittest.TestCase):
 		              HAUMEA_DASH_PASSWORD='s3cret', HAUMEA_SYMBOLS_DIR=str(cls.symbols_dir),
 		              HAUMEA_FETCH_SYMBOLS='0', HAUMEA_RATE_PINGS='1000', HAUMEA_RATE_REPORTS='1000',
 		              DISCORD_WEBHOOK_URL=f'http://127.0.0.1:{cls.hook.server_address[1]}/api/webhooks/1/x',
-		              HAUMEA_ALERT_SPIKE='5', HAUMEA_ALERT_EVERY='3600')
+		              HAUMEA_ALERT_SPIKE='5', HAUMEA_ALERT_EVERY='3600', HAUMEA_RATE_PREFABS='1000',
+		              HAUMEA_PREFABS_TOKEN='github_pat_test', HAUMEA_PREFABS_PER_DAY='6',
+		              HAUMEA_GITHUB_API=f'http://127.0.0.1:{cls.hook.server_address[1]}/github')
 		cls.httpd, cls.service, cls.stop = haumea_telemetry.serve(config)
 		threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
 		cls.base = f'http://127.0.0.1:{port}'
@@ -312,6 +337,62 @@ class ServerTests(unittest.TestCase):
 		self.assertEqual(self.db('SELECT COUNT(*) FROM reports WHERE id = ?', (r['id'],))[0][0], 0)
 
 	# ---- alerts ----
+
+	# ---- shared prefabs ----
+
+	def wait_for(self, check, seconds=10):
+		end = time.time() + seconds
+		while time.time() < end:
+			if check():
+				return True
+			time.sleep(0.05)
+		return False
+
+	def test_shared_prefab_becomes_an_issue_and_a_message(self):
+		FakeWebhook.issues.clear()
+		self.db('DELETE FROM prefabs')
+		body = 'HAUMEA_PREFAB 4\ntags bench ```park```\n1280, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0\n'
+		status, _ = self.post('/haumea/prefabs', {
+			'name': 'Bench @everyone [x](https://evil)', 'place': 'park\nline two', 'tags': 'bench, park',
+			'author': '  neu  ', 'version': '1.1.1.439', 'prefab': body})
+		self.assertEqual(status, 202)
+		self.assertTrue(self.wait_for(lambda: self.db('SELECT discord FROM prefabs')[0][0] == 1))
+		auth, path, issue = FakeWebhook.issues[-1]
+		self.assertEqual(auth, 'Bearer github_pat_test')
+		self.assertEqual(path, '/github/repos/Haumea-Team/prefabs/issues')
+		self.assertEqual(issue['labels'], ['prefab'])
+		self.assertTrue(issue['title'].startswith('Prefab: Bench'))
+		self.assertIn('**Where it fits:** park line two', issue['body'])
+		self.assertIn('**Shared by:** neu', issue['body'])
+		self.assertNotIn('@everyone', issue['body'])	# no mentions,
+		self.assertNotIn('](https://', issue['body'])	# no links
+		self.assertIn('````\n' + body.rstrip() + '\n````', issue['body'])	# a fence the file can't close
+		post = next(p for p in reversed(FakeWebhook.posts) if p['embeds'][0]['title'].startswith('Prefab shared'))
+		self.assertEqual(post['allowed_mentions'], {'parse': []})
+		self.assertEqual(post['embeds'][0]['url'], 'https://github.com/x/issues/' + str(len(FakeWebhook.issues)))
+		# Posts arrive on several threads: the file is found by its name.
+		name, data = next(f for f in reversed(FakeWebhook.files) if f and f[0].startswith('Bench'))
+		self.assertEqual(name, 'Bench everyone xhttpsevil.haumea')
+		self.assertEqual(data.decode(), body)
+		self.assertEqual(self.db('SELECT issue_url FROM prefabs')[0][0][:19], 'https://github.com/')
+
+	def test_bad_prefabs(self):
+		good = {'name': 'x', 'prefab': 'HAUMEA_PREFAB 4\n1280, 0, 0, 0, 0, 0, 0\n'}
+		for bad in ({'name': '', 'prefab': good['prefab']}, {'name': 'x', 'prefab': 'not a prefab'},
+		            dict(good, extra=1), dict(good, version='latest'),
+		            dict(good, prefab='HAUMEA_PREFAB 4\n-1000, 0, 0, 0, 0, 0, 0\n'),
+		            dict(good, prefab='HAUMEA_PREFAB 4\nmaterial 0 0 -1001 1 0x0 "x" "y"\n'),
+		            dict(good, prefab='HAUMEA_PREFAB 4\n' + 'x' * (300 * 1024))):
+			status, _ = self.post('/haumea/prefabs', bad)
+			self.assertIn(status, (400, 413), bad.get('name'))
+
+	def test_prefabs_a_day(self):
+		self.db('DELETE FROM prefabs')
+		good = {'name': 'x', 'prefab': 'HAUMEA_PREFAB 4\n1280, 0, 0, 0, 0, 0, 0\n'}
+		codes = [self.post('/haumea/prefabs', good)[0] for _ in range(8)]
+		self.assertEqual(codes, [202] * 6 + [503] * 2)
+		self.wait_for(lambda: not self.db('SELECT 1 FROM prefabs WHERE discord = 0'))
+		self.db('DELETE FROM prefabs')
 
 	def test_alerts_batched_with_429(self):
 		self.service.alerter.flush()

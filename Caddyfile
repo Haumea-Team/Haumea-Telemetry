@@ -25,10 +25,10 @@ reports.itsneufox.xyz {
 	log {
 		output discard
 	}
-	@reports path /haumea/reports
+	@reports path /haumea/reports /haumea/prefabs
 	handle @reports {
 		request_body {
-			max_size 256KB
+			max_size 264KB
 		}
 		reverse_proxy 127.0.0.1:8787
 	}

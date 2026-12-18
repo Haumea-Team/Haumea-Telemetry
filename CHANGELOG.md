@@ -11,6 +11,10 @@
 - Fixed: Windows crash stacks never got names. llvm-symbolizer won't read a PDB on its own; it now
   reads it through the exe (in the symbols zip from the next release on, or a stand-in exe for older
   zips that have only the PDB), with the report's RVAs relative to the image base.
+- Shared prefabs: `POST /haumea/prefabs` takes a prefab from Haumea's Share form (no GitHub account
+  needed), keeps it, opens the review issue on Haumea-Team/prefabs with `HAUMEA_PREFABS_TOKEN` and
+  posts it to Discord with the `.haumea` file. Rate limited per address and per day; text is plain
+  in the issue (no mentions, links or markup).
 - Windows reports from the Direct3D 9 build (haumea-d3d9.exe) get names too, from the zip's
   `windows-d3d9/` symbols; the build_id says which Windows build a report is from.
 - Fixed: right after the machine booted, the dashboard turned every Cloudflare Access sign-in away for

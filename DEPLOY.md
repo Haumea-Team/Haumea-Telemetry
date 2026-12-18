@@ -36,7 +36,8 @@ sudo apt update && sudo apt install -y caddy
 If something else (nginx, Apache) already serves itsneufox.xyz on ports 80
 and 443, either move that site into Caddy too, or proxy the two new names from
 the existing server to `127.0.0.1:8787` instead of using Caddy, with the same
-body limits (1 KB for pings, 256 KB for reports) and no access log.
+body limits (1 KB for pings, 256 KB for reports, 264 KB for shared prefabs at
+`/haumea/prefabs`) and no access log.
 
 Add the two blocks from this folder's `Caddyfile` to `/etc/caddy/Caddyfile`,
 then:
@@ -109,6 +110,15 @@ HAUMEA_DAILY_SUMMARY=1
 #HAUMEA_REPORT_DAYS=183       reports are deleted after this long
 #HAUMEA_RATE_PINGS=30         per IP address per minute (counted in memory only)
 #HAUMEA_RATE_REPORTS=10
+#HAUMEA_RATE_PREFABS=3        shared prefabs per IP address per minute
+#HAUMEA_PREFABS_PER_DAY=50    shared prefabs a day from everyone; more get 503 until tomorrow
+
+# Shared prefabs become issues on GitHub (optional; without it they only go to
+# Discord). A fine-grained token: github.com > Settings > Developer settings >
+# Fine-grained tokens, resource owner Haumea-Team, only the prefabs repository,
+# permission Issues: Read and write. Nothing else.
+#HAUMEA_PREFABS_TOKEN=github_pat_...
+#HAUMEA_PREFABS_REPO=Haumea-Team/prefabs
 ```
 
 `pwgen -s 32 1` or `openssl rand -base64 24` makes a good password. The
@@ -122,6 +132,12 @@ install IDs. Anyone who can read the Discord channel can read the attachment,
 so use a private channel for the webhook. The regular daily message is sent
 once per UTC day after 09:00 and summarizes active and new installs, reports,
 systems, channels and the top reported groups.
+
+A prefab someone shares from Haumea (no GitHub account needed) arrives at
+`/haumea/prefabs`: it is kept, opened as an issue labelled `prefab` with the
+token above, and posted to the channel with the `.haumea` file attached. Review
+it there and add it to the prefabs repository as before. The token is a secret
+like the webhook: it lives only in this file and is never logged.
 
 ## 4b. Cloudflare Access for the dashboard
 
