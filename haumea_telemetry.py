@@ -85,6 +85,8 @@ DEFAULTS = {
 	'HAUMEA_PREFABS_TOKEN': '',
 	'HAUMEA_PREFABS_PER_DAY': '50',
 	'HAUMEA_GITHUB_API': 'https://api.github.com',
+	# Whose releases' download counts the pages show, asked every 6 hours; empty: none.
+	'HAUMEA_DOWNLOADS_REPO': 'Haumea-Team/Haumea-Studio',
 	'HAUMEA_TRUST_PROXY': '1',	# X-Forwarded-For from 127.0.0.1 (Caddy)
 	'DISCORD_WEBHOOK_URL': '',
 	'HAUMEA_ALERT_SPIKE': '10',	# reports of one group in an hour
@@ -506,6 +508,32 @@ class Service:
 			print(f'prefabs: GitHub {type(e).__name__}', file=sys.stderr)
 		return ''
 
+	def fetch_downloads(self):
+		"""Downloads per release, newest first, from GitHub's public API: the
+		editor's own files, not its symbols or checksums. Kept in state, so a
+		failed fetch leaves the last numbers."""
+		repo = self.config['HAUMEA_DOWNLOADS_REPO']
+		if not re.fullmatch(r'[\w.-]+/[\w.-]+', repo):
+			return False
+		req = urllib.request.Request(f"{self.config['HAUMEA_GITHUB_API'].rstrip('/')}/repos/{repo}/releases?per_page=30",
+		                             headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'haumea-telemetry'})
+		try:
+			with urllib.request.urlopen(req, timeout=20) as r:
+				releases = []
+				for release in json.loads(r.read()):
+					version = re.match(r'v?(\d+\.\d+\.\d+\.\d+)', release['tag_name'])
+					if version and not release.get('draft'):
+						releases.append((version[1], sum(int(a['download_count']) for a in release['assets']
+						                 if not a['name'].startswith(('haumea-symbols', 'SHA256SUMS')))))
+		except (OSError, ValueError, KeyError, TypeError) as e:
+			print(f'downloads: GitHub {type(e).__name__}', file=sys.stderr)
+			return False
+		releases.sort(key=lambda r: version_key(r[0]), reverse=True)
+		self.store.q("INSERT INTO state (key, value) VALUES ('downloads', ?) "
+		             'ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+		             (json.dumps({'fetched': iso(now()), 'releases': releases}),))
+		return True
+
 	def link_worker(self, stop):
 		while not stop.is_set():
 			try:
@@ -829,17 +857,21 @@ footer{{color:#9aa1ad;font-size:12px}}@media(max-width:600px){{main{{padding:16p
 		top = self.s.store.q('SELECT g.title, g.version, COUNT(r.id) FROM reports r JOIN crash_groups g '
 		                     'ON g.id = r.group_id WHERE r.received >= ? AND r.received < ? '
 		                     'GROUP BY g.id ORDER BY 3 DESC LIMIT 5', (start, end))
+		_, uncounted = dashboard.uncounted_reports(self.s, start, end)
 		lines = '\n'.join(f'{n}× {title} ({version})' for title, version, n in top) or 'No reports.'
 		os_line = ' · '.join(f'{name}: {n}' for name, n in os_counts) or 'No pings'
 		channel_line = ' · '.join(f'{name}: {n}' for name, n in channel_counts) or 'No pings'
 		return self.post({'username': 'Haumea Studio', 'allowed_mentions': {'parse': []}, 'embeds': [{
 			'title': f'Daily summary for {day}', 'color': 0x3498DB,
-			'fields': [{'name': 'Installs', 'value': f'Active: {users:,}\nNew: {new_installs:,}', 'inline': True},
+			'fields': [{'name': 'Opted-in installs', 'value': f'Used that day: {users:,}\nNew: {new_installs:,}',
+			            'inline': True},
 			           {'name': 'Reports', 'value': f'Crashes: {report_counts.get("crash", 0):,}\n'
-			            f'Errors: {report_counts.get("error", 0):,}\nGroups: {groups:,}', 'inline': True},
-			           {'name': 'Active by system', 'value': os_line[:1000], 'inline': True},
-			           {'name': 'Active by channel', 'value': channel_line[:1000], 'inline': True},
-			           {'name': 'Top reported groups', 'value': lines[:1000]}]}]})
+			            f'Errors: {report_counts.get("error", 0):,}\nGroups: {groups:,}'
+			            + (f'\nFrom installs not counted: {uncounted:,}' if uncounted else ''), 'inline': True},
+			           {'name': 'Opted in, by system', 'value': os_line[:1000], 'inline': True},
+			           {'name': 'Opted in, by channel', 'value': channel_line[:1000], 'inline': True},
+			           {'name': 'Top reported groups', 'value': lines[:1000]}],
+			'footer': {'text': 'Only installs with the daily ping on are counted; the real number is higher.'}}]})
 
 
 # ---- dashboard -------------------------------------------------------------------
@@ -1012,10 +1044,14 @@ def background(service, stop):
 	"""Alerts every HAUMEA_ALERT_EVERY seconds, the cleanup and the daily
 	summary once a day."""
 	last_cleanup = ''
+	next_downloads = 0
 	every = max(5, int(service.config['HAUMEA_ALERT_EVERY']))
 	while not stop.wait(every):
 		try:
 			service.alerter.flush()
+			if time.monotonic() >= next_downloads:
+				next_downloads = time.monotonic() + 6 * 3600
+				service.fetch_downloads()
 			day = now().strftime('%Y-%m-%d')
 			if day != last_cleanup:
 				service.cleanup()

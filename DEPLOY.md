@@ -119,6 +119,7 @@ HAUMEA_DAILY_SUMMARY=1
 # permission Issues: Read and write. Nothing else.
 #HAUMEA_PREFABS_TOKEN=github_pat_...
 #HAUMEA_PREFABS_REPO=Haumea-Team/prefabs
+#HAUMEA_DOWNLOADS_REPO=Haumea-Team/Haumea-Studio
 ```
 
 `pwgen -s 32 1` or `openssl rand -base64 24` makes a good password. The

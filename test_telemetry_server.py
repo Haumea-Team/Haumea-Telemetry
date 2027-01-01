@@ -74,6 +74,17 @@ class FakeWebhook(http.server.BaseHTTPRequestHandler):
 				return m[1].decode(), data[:-2]
 		return None
 
+	def do_GET(self):	# GitHub's releases
+		assets = lambda **n: [{'name': k.replace('_', '-'), 'download_count': v} for k, v in n.items()]
+		data = json.dumps([
+			{'tag_name': 'v1.1.0.2-production', 'assets': assets(Setup=31, Portable=12, haumea_symbols=500)},
+			{'tag_name': 'v1.1.1.9-production', 'assets': assets(Setup=100, SHA256SUMS=700)},
+			{'tag_name': 'v9.9.9.9-beta', 'draft': True, 'assets': assets(Setup=900)}]).encode()
+		self.send_response(200)
+		self.send_header('Content-Length', str(len(data)))
+		self.end_headers()
+		self.wfile.write(data)
+
 	def do_POST(self):
 		body = self.rfile.read(int(self.headers['Content-Length']))
 		if self.path.startswith('/github/repos/'):
@@ -314,6 +325,37 @@ class ServerTests(unittest.TestCase):
 		self.assertIn('1.0.0.31', page)	# a version's report count
 		for private in ('Secret GPU 9000', r['id'], 'f' * 32, 'SIGSEGV in', '/dashboard/'):
 			self.assertNotIn(private, page)
+
+	def test_downloads_per_release(self):
+		self.assertTrue(self.service.fetch_downloads())
+		kept = json.loads(self.db("SELECT value FROM state WHERE key = 'downloads'")[0][0])['releases']
+		self.assertEqual(kept, [['1.1.1.9', 100], ['1.1.0.2', 43]])
+		self.assertIn('Downloads per release', self.get('/stats', auth=False)[1])
+		self.assertIn('Downloads per release', self.get('/dashboard')[1])
+
+	def test_reports_from_installs_that_are_not_counted(self):
+		day = '2020-02-02'
+		for extra in ({}, {}, {'uid': 'a' * 32}):
+			r = report(version='1.0.0.32', **extra)
+			self.assertEqual(self.post('/haumea/reports', r)[0], 204)
+			self.db('UPDATE reports SET received = ? WHERE id = ?', (day + 'T10:00:00Z', r['id']))
+		self.assertEqual(haumea_telemetry.dashboard.uncounted_reports(
+			self.service, day + 'T00:00:00Z', '2020-02-03T00:00:00Z'), (3, 2))
+		self.post('/haumea/reports', report(version='1.0.0.32'))
+		for path in ('/stats', '/dashboard'):
+			self.assertIn('came from installs that are not counted', self.get(path)[1])
+
+	def test_daily_summary_says_what_it_counts(self):
+		r = report(version='1.0.0.33')
+		self.post('/haumea/reports', r)
+		yesterday = (haumea_telemetry.now() - haumea_telemetry.dt.timedelta(days=1)).strftime('%Y-%m-%dT12:00:00Z')
+		self.db('UPDATE reports SET received = ? WHERE id = ?', (yesterday, r['id']))
+		self.assertTrue(self.service.alerter.daily_summary())
+		embed = FakeWebhook.posts[-1]['embeds'][0]
+		fields = {f['name']: f['value'] for f in embed['fields']}
+		self.assertIn('Used that day: 0', fields['Opted-in installs'])
+		self.assertIn('From installs not counted: 1', fields['Reports'])
+		self.assertIn('real number is higher', embed['footer']['text'])
 
 	def test_privacy_page(self):
 		code, page = self.get('/privacy', auth=False)
@@ -683,7 +725,7 @@ class AccessTests(unittest.TestCase):
 		code, page = self.get('/dashboard', {'Cf-Access-Jwt-Assertion': token(self.key, self.claims())})
 		self.assertEqual(code, 200)
 		self.assertIn('dev@example.com', page)
-		self.assertIn('Active installs per day', page)
+		self.assertIn('Opted-in installs per day', page)
 		# The browser's cookie works as well as Cloudflare's header.
 		code, _ = self.get('/dashboard?days=7&show=all', {'Cookie': 'CF_Authorization=' + token(self.key, self.claims())})
 		self.assertEqual(code, 200)

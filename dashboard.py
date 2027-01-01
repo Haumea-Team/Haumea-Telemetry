@@ -176,9 +176,12 @@ def pct(n, total):
 
 
 def change(now_n, before_n, what):
-	"""'+9% on last week', in green or red; empty without anything to compare."""
+	"""'+9% on last week', in green or red; empty without anything to compare.
+	Under 10 the number itself: 1 to 4 is not '+300%'."""
 	if not before_n:
 		return ''
+	if before_n < 10:
+		return f'{before_n} {esc(what)}'
 	d = round((now_n - before_n) * 100 / before_n)
 	cls = 'up' if d > 0 else 'down' if d < 0 else ''
 	return f'<span class="{cls}">{"+" if d > 0 else ""}{d}% on {esc(what)}</span>'
@@ -255,8 +258,48 @@ def spark(counts):
 	        f'{bars}</div>')
 
 
+OPT_IN_NOTE = ('Only installs whose user said yes to the daily ping are counted, on the days they used Haumea. '
+               'Everyone else is invisible here, so the real number of users is higher.')
+
+
+def uncounted_reports(s, first, last):
+	"""(all reports, those without an install ID) received from first up to
+	last: a report carries the ID only while the ping is on, so the second
+	came from installs that the numbers leave out."""
+	try:
+		total, without = s.store.q("SELECT COUNT(*), SUM(json_extract(body, '$.uid') IS NULL) FROM reports "
+		                           'WHERE received >= ? AND received < ?', (first, last))[0]
+	except Exception:	# an SQLite without JSON functions
+		return 0, 0
+	return total, without or 0
+
+
+def uncounted_note(s, t):
+	total, without = uncounted_reports(s, stamp(t - dt.timedelta(days=30)), stamp(t + dt.timedelta(days=1)))
+	return (f' In the last 30 days, {without:,} of {total:,} crash and error reports came from installs that '
+	        'are not counted.' if without else '')
+
+
+def downloads_card(s):
+	"""Downloads per release, as GitHub counts them (haumea_telemetry.py fetches them)."""
+	row = s.store.q("SELECT value FROM state WHERE key = 'downloads'")
+	try:
+		releases = json.loads(row[0][0])['releases'] if row else []
+	except (ValueError, KeyError, TypeError):
+		releases = []
+	if not releases:
+		return ''
+	most = max(n for _, n in releases) or 1
+	rows = ''.join(f'<div class="split"><span class="name mono">{esc(v)}</span><div class="meter">'
+	               f'<div class="{"first" if i == 0 else ""}" style="width:{round(n * 100 / most)}%"></div></div>'
+	               f'<span class="n">{n:,}</span></div>' for i, (v, n) in enumerate(releases[:6]))
+	return (f'<section class="card" id="downloads"><h2>Downloads per release</h2><div class="muted small" '
+	        'style="margin-top:-8px">Counted by GitHub, whether or not the ping is on. Downloads, not people: '
+	        f'updates and repeated downloads count too</div>{rows}</section>')
+
+
 def installs_chart(s, t, days):
-	"""Active installs per day, stacked by channel."""
+	"""Installs that pinged per day, stacked by channel."""
 	day = lambda n: (t - dt.timedelta(days=n)).strftime('%Y-%m-%d')
 	per_day = {}
 	for d, channel, n in s.store.q('SELECT day, channel, COUNT(*) FROM active_days WHERE day >= ? '
@@ -273,10 +316,10 @@ def installs_chart(s, t, days):
 		columns += f'<div title="{esc(label)}">{segs}</div>'
 	legend = ''.join(f'<span><i class="sw" style="background:{colour}"></i>{c}</span>'
 	                 for c, colour in CHANNEL_COLOURS[:3])
-	return (f'<div class="card wide" id="installs"><div class="head"><h2>Active installs per day</h2>'
+	return (f'<div class="card wide" id="installs"><div class="head"><h2>Opted-in installs per day</h2>'
 	        f'<div class="legend">{legend}</div></div>'
 	        f'<div class="chart"><div class="axis"><span>{top}</span><span>{top // 2}</span><span>0</span></div>'
-	        f'<div class="bars" role="img" aria-label="Active installs per day for the last {days} days, '
+	        f'<div class="bars" role="img" aria-label="Opted-in installs per day for the last {days} days, '
 	        f'by channel">{columns}</div></div>'
 	        f'<div class="under" style="padding-left:38px"><span>{days - 1} days ago</span><span>today</span></div>'
 	        '</div>')
@@ -306,9 +349,9 @@ def usage_card(s, t):
 		          f'<span class="soft">{n:,} · {pct(n, total)}</span></div><div class="meter">'
 		          f'<div class="{"first" if i == 0 else ""}" style="width:{pct(n, total)}"></div></div></div>')
 	pairs = lambda rows: ''.join(f'<div class="pair"><span>{esc(v)}</span><span class="soft">'
-	                             f'{pct(n, sum(m for _, m in rows))}</span></div>' for v, n in rows)
+	                             f'{n:,} · {pct(n, sum(m for _, m in rows))}</span></div>' for v, n in rows)
 	return (f'<div class="card narrow"><h2>Versions in use</h2>'
-	        f'<div class="muted small" style="margin-top:-8px">Installs seen in the last 30 days</div>'
+	        f'<div class="muted small" style="margin-top:-8px">Opted-in installs seen in the last 30 days</div>'
 	        f'{vrows or "<div class=empty>No installs yet.</div>"}<div class="rule"></div>'
 	        f'<div class="cols"><div><h3>Systems</h3>{pairs([(system(v), n) for v, n in split("os")])}</div>'
 	        f'<div><h3>Channels</h3>{pairs(split("channel"))}</div></div></div>')
@@ -340,10 +383,10 @@ def home(s, query, user):
 	                                   f'{regressions} regression{"s" * (regressions != 1)}' if regressions else '')
 	                       if x)
 	kpis = [
-		('Active today', today, change(today, week_ago, 'last week')),
-		('Active, 7 days', week, change(week, week_before, 'the 7 before')),
-		('Active, 30 days', month, change(month, month_before, 'the 30 before')),
-		('New installs, 7 days', new_installs[0],
+		('Opted in, today', today, change(today, week_ago, 'the same day last week')),
+		('Opted in, 7 days', week, change(week, week_before, 'the 7 days before')),
+		('Opted in, 30 days', month, change(month, month_before, 'the 30 days before')),
+		('New opt-ins, 7 days', new_installs[0],
 		 f'{pct(new_installs[1] or 0, new_installs[0])} on beta' if new_installs[0] else ''),
 		('Crash reports, 7 days', reports_week,
 		 f'<span class="down">{esc(crash_note)}</span>' if crash_note else ''),
@@ -351,8 +394,9 @@ def home(s, query, user):
 	body = '<section class="kpis" aria-label="Totals">' + ''.join(
 		f'<div class="card kpi"><div class="muted">{esc(label)}</div><div class="n">{n:,}</div>'
 		f'<div class="d">{note}</div></div>' for label, n, note in kpis) + '</section>'
+	body += f'<div class="soft">{OPT_IN_NOTE}{uncounted_note(s, t)}</div>'
 
-	body += f'<section class="row">{installs_chart(s, t, days)}{usage_card(s, t)}</section>'
+	body += f'<section class="row">{installs_chart(s, t, days)}{usage_card(s, t)}</section>{downloads_card(s)}'
 
 	# Crash and error groups.
 	order = {'regression': 0, 'new': 1, 'open': 2, 'fixed': 3}
@@ -557,7 +601,7 @@ def public(s, query):
 	active = lambda first: s.store.q('SELECT COUNT(DISTINCT uid) FROM active_days WHERE day >= ?', (day(first),))[0][0]
 	month = stamp(t - dt.timedelta(days=30))
 	reports = s.store.q('SELECT COUNT(*) FROM reports WHERE received >= ?', (month,))[0][0]
-	kpis = [('Active today', active(0)), ('Active, 7 days', active(6)), ('Active, 30 days', active(29)),
+	kpis = [('Opted in, today', active(0)), ('Opted in, 7 days', active(6)), ('Opted in, 30 days', active(29)),
 	        ('Crash and error reports, 30 days', reports)]
 	body = ('<section class="card"><h2>Why this page</h2><div class="soft">Haumea Studio can send a small daily ping '
 	        'and, when it crashes, a crash report: both are off until you say yes in the editor, and both can be '
@@ -566,7 +610,8 @@ def public(s, query):
 	body += '<section class="kpis" aria-label="Totals">' + ''.join(
 		f'<div class="card kpi"><div class="muted">{esc(label)}</div><div class="n">{n:,}</div></div>'
 		for label, n in kpis) + '</section>'
-	body += f'<section class="row">{installs_chart(s, t, days)}{usage_card(s, t)}</section>'
+	body += f'<div class="soft">{OPT_IN_NOTE}{uncounted_note(s, t)}</div>'
+	body += f'<section class="row">{installs_chart(s, t, days)}{usage_card(s, t)}</section>{downloads_card(s)}'
 
 	per_version = s.store.q('SELECT version, COUNT(*), COUNT(DISTINCT group_id) FROM reports WHERE received >= ? '
 	                        'GROUP BY version', (month,))
