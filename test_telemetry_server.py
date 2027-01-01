@@ -357,6 +357,16 @@ class ServerTests(unittest.TestCase):
 		self.assertIn('From installs not counted: 1', fields['Reports'])
 		self.assertIn('real number is higher', embed['footer']['text'])
 
+	def test_memory_use(self):
+		r = report(version='1.0.0.34', memory_mb={'used': 850, 'peak': 1200, 'total': 8192, 'available': 512, 'x': 'y'})
+		self.assertEqual(self.post('/haumea/reports', r)[0], 204)
+		page = self.get(f"/dashboard/report/{r['id']}")[1]
+		self.assertIn('Haumea 850 MB (peak 1,200 MB), 512 of 8,192 MB free', page)
+		kept = json.loads(self.db('SELECT body FROM reports WHERE id = ?', (r['id'],))[0][0])
+		self.assertEqual(set(kept['memory_mb']), {'used', 'peak', 'total', 'available'})
+		for bad in ('lots', {'used': -1}, {'used': '5'}, {'used': True}):
+			self.assertEqual(self.post('/haumea/reports', report(memory_mb=bad))[0], 400)
+
 	def test_privacy_page(self):
 		code, page = self.get('/privacy', auth=False)
 		self.assertEqual(code, 200)

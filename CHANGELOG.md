@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Crash reports show the memory Haumea was using and what the computer had free (`memory_mb`, sent by
+  newer versions of the editor; older reports are taken as before).
 - The usage numbers say what they are: installs that said yes to the daily ping, not all users. The
   dashboard, `/stats` and the Discord summary call them opted-in installs and say how many crash reports
   came from installs that aren't counted. Changes from under 10 show the number, not a percentage.

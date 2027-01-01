@@ -282,6 +282,16 @@ def validate_report(data):
 		raise Bad('context')
 	r['context'] = {'mode': text(ctx.get('mode', ''), 16, 'mode', required=False),
 	                'window': text(ctx.get('window', ''), 120, 'window', required=False)}
+	memory = data.get('memory_mb')	# only newer versions of the editor send it
+	if memory is not None:
+		if not isinstance(memory, dict):
+			raise Bad('memory_mb')
+		r['memory_mb'] = {}
+		for key in ('used', 'peak', 'total', 'available'):
+			mb = memory.get(key, 0)
+			if not isinstance(mb, int) or isinstance(mb, bool) or mb < 0:
+				raise Bad('memory_mb')
+			r['memory_mb'][key] = min(mb, 10**9)
 	if 'uid' in data:
 		r['uid'] = match(data['uid'], UID, 'uid')
 	return r
@@ -732,6 +742,7 @@ class Alerter:
 			context = r.get('context', {})
 			meta += ''.join(f'<div><span>{label}</span><strong>{esc(context.get(key) or "–")}</strong></div>'
 			                for key, label in (('mode', 'mode'), ('window', 'window')))
+			meta += f'<div><span>memory</span><strong>{esc(dashboard.memory_text(r) or "–")}</strong></div>'
 			log_text = '\n'.join(r.get('log', [])) if r else ''
 			for private_id in (r.get('uid'), r.get('id')):
 				if private_id:

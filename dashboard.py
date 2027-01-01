@@ -171,6 +171,15 @@ def system(os_, version=''):
 	return version or SYSTEM_NAMES.get(os_, os_)
 
 
+def memory_text(r):
+	"""A report's RAM: 'Haumea 850 MB (peak 1,200 MB), 512 of 8,192 MB free'."""
+	m = r.get('memory_mb') or {}
+	if not m.get('used'):
+		return ''
+	text = f"Haumea {m['used']:,} MB (peak {m.get('peak', 0):,} MB)"
+	return text + (f", {m.get('available', 0):,} of {m['total']:,} MB free" if m.get('total') else '')
+
+
 def pct(n, total):
 	return f'{round(n * 100 / total)}%' if total else '0%'
 
@@ -573,6 +582,7 @@ def report(s, rid, user, uid_pattern):
 	ctx = r.get('context', {})
 	fields += ''.join(f'<div><span class="muted small">{k}</span><span>{esc(ctx.get(k, "")) or "–"}</span></div>'
 	                  for k in ('mode', 'window'))
+	fields += f'<div><span class="muted small">memory</span><span>{esc(memory_text(r)) or "–"}</span></div>'
 	body = (f'<nav class="crumbs" aria-label="Breadcrumb"><a href="/dashboard">Overview</a><span aria-hidden="true">/'
 	        f'</span><a href="/dashboard/group/{gid}">Group {gid}</a><span aria-hidden="true">/</span>'
 	        f'<span class="soft mono">{esc(rid)}</span></nav>'
@@ -631,7 +641,7 @@ def public(s, query):
 	         'fields. The id is random, made the first time you say yes, and deleted from your computer when '
 	         f'you turn the ping off.</div><pre>{esc(ping)}</pre><div class="soft">A crash report, sent only when you choose to, '
 	         'adds the editor\'s own stack (where in the code it crashed), its last log lines with your folders '
-	         'replaced by &lt;GTA&gt; and &lt;WORKSPACE&gt;, the system and graphics card, which window was '
+	         'replaced by &lt;GTA&gt; and &lt;WORKSPACE&gt;, the system, graphics card and memory use, which window was '
 	         'open, and the ping\'s id while the ping is on (so one computer\'s crashes count once). Pings are kept '
 	         f'{esc(s.config["HAUMEA_PING_DAYS"])} days, reports {esc(s.config["HAUMEA_REPORT_DAYS"])}.</div>'
 	         f'<div style="display:flex;flex-wrap:wrap;gap:16px"><a href="/privacy">Privacy page</a>'
